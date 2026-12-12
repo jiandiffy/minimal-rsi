@@ -1,90 +1,108 @@
-"""Run or verify the single-seed Luna experiment. Aggregate errors use radians."""
+"""Rebuild or verify the complete Harness-only experiment."""
 
 import argparse
 import csv
-from dataclasses import replace
 from io import StringIO
 import json
 from pathlib import Path
 
 import numpy as np
 
-from agent import Variant, agent_loop
-from joint import make_batch, rollout, simulate
+from agent import DEFAULT, Rules, evaluate
+from improve import CHECKPOINTS, ROUNDS, evolve
+from tracking import CELLS, measure, tasks
 
-SEED = 42
-LOADS = (0., .25, .5, .75, 1.)
-
-
-def first_reply(path: Path) -> str:
-    """Read the full loop's first proposal for the matched ablations."""
-    with path.open() as f:
-        return json.loads(next(f))["reply"]
+# Same number of candidate evaluations as the editor. No diagnostics affect this grid.
+GRID = [(f"P{i}R", f"P{j}S") for i in (4, 8, 12) for j in (16, 20, 24, 28)]
 
 
-def score(chains: dict[Variant, list[dict]]) -> str:
-    """Pair all measurements by trajectory, including the inertia sweep."""
-    test = make_batch(SEED, "test")
-    loads = [replace(test, inertia=test.inertia+d) for d in LOADS[1:]]
-    initial = chains[Variant.FULL][0]["policy"]["weights"]
-    baseline, _ = simulate(test, initial)
-    baseline_mse = np.mean(baseline**2, axis=0)
-    rows = []
-    for variant, history in chains.items():
-        for index, observation in enumerate(history):
-            weights = observation["policy"]["weights"]
-            error, _ = simulate(test, weights)
-            row = {"variant": variant.value, "seed": SEED, "round": index,
-                   "valid": observation["valid"],
-                   "test": round(float(np.sqrt(np.mean(error**2))), 9),
-                   "mae": round(float(np.mean(np.abs(error))), 9),
-                   "peak": round(float(np.max(np.abs(error))), 9),
-                   "improved": int(np.sum(np.mean(error**2, axis=0) < baseline_mse))}
-            for delta, batch in zip(LOADS[1:], loads, strict=True):
-                row[f"load_{delta:.2f}"] = round(rollout(batch, weights)["rmse"], 9)
-            rows.append(row)
-    output = StringIO()
-    writer = csv.DictWriter(output, fieldnames=rows[0], lineterminator="\n")
+def as_csv(rows: list[dict]) -> str:
+    """Serialize with stable decimal precision and LF line endings."""
+    text = StringIO()
+    writer = csv.DictWriter(text, fieldnames=rows[0], lineterminator="\n")
     writer.writeheader()
     writer.writerows(rows)
-    return output.getvalue()
+    return text.getvalue()
 
 
-def paired_errors(folder: Path):
-    """Measure both policies on identical tasks and compute reference inverse dynamics."""
-    test = make_batch(SEED, "test")
-    last = json.loads((folder / "42.jsonl").read_text().splitlines()[-1])
-    weights = last["input"]["content"]["incumbent"]["policy"]["weights"]
-    before, _ = simulate(test, [0.]*len(weights))
-    after, _ = simulate(test, weights)
-    ideal = test.inertia*test.acceleration + test.damping*test.v + test.gravity*np.sin(test.q)
-    learned = np.sum(test.features * weights, axis=-1)
-    return test, before, after, ideal, learned
+def fixed_pair() -> tuple[Rules, str]:
+    """Select one unconditional tool pair on validation data, before opening test."""
+    data = tasks("validation")
+    rows = []
+    for pair in GRID:
+        result = evaluate(data, dict.fromkeys(CELLS, pair))
+        rows.append({"first": pair[0], "second": pair[1], "validation_mrad": result["mean"]})
+    idx = int(np.argmin([r["validation_mrad"] for r in rows]))
+    return dict.fromkeys(CELLS, GRID[idx]), as_csv(rows)
 
 
-def episode_data(folder: Path) -> str:
-    """Summarize the full loop's gains and losses on every individual trajectory."""
-    test, before, after, ideal, learned = paired_errors(folder)
-    e0, e8 = [1000*np.sqrt(np.mean(e**2, axis=0)) for e in (before, after)]
-    f = StringIO()
-    writer = csv.writer(f, lineterminator="\n")
-    writer.writerow(["id", "omega", "pd_mrad", "full_mrad", "required_rms_Nm", "feed_rms_Nm"])
-    for k, freq in enumerate(test.omega):
-        metrics = [freq, e0[k], e8[k], np.mean(ideal[:, k]**2)**.5,
-                   np.mean(learned[:, k]**2)**.5]
-        writer.writerow([k, *(round(float(x), 8) for x in metrics)])
-    return f.getvalue()
+def swapped_control(test, pairs: list[tuple[str, str]]) -> list[dict]:
+    """Post-hoc control: exchange tool pairs between neighbors without changing counts."""
+    adjacent = [pairs[i ^ 1] for i in range(len(pairs))]
+    names = [["P0R"]*len(pairs), *map(list, zip(*adjacent))]
+    errors = np.stack([measure(test, tools).error for tools in names])
+    selected = [names[slot][i] for i, slot in enumerate(errors.argmin(axis=0))]
+    exam = measure(test, selected, exam=True)
+    return [{"task": i, "donor": i ^ 1, "first": pair[0], "second": pair[1],
+             "chosen": selected[i], "three_mrad": round(float(exam.error[i]*1000), 6)}
+            for i, pair in enumerate(adjacent)]
 
 
-def collect(folder: Path, *, replay: bool) -> dict[str, str]:
-    """Branch from the full run at round one and score only after every finish."""
-    full = folder / "42.jsonl"
-    histories = {Variant.FULL: agent_loop(SEED, full, replay=replay)}
-    common = first_reply(full)
-    for variant in (Variant.MASKED, Variant.NO_SIGNAL, Variant.CURRENT):
-        histories[variant] = agent_loop(SEED, folder / f"{variant}.jsonl",
-                                        variant=variant, first=common, replay=replay)
-    return {"summary.csv": score(histories), "episodes.csv": episode_data(folder)}
+def score(history: list[Rules]) -> dict[str, str]:
+    """Evaluate frozen versions with new contexts on identical held-out tasks."""
+    if len(history) != ROUNDS + 1:
+        raise ValueError("finish all edits before scoring")
+    fixed, grid = fixed_pair()
+    test = tasks("test")
+    count = len(test.amp)
+    base = measure(test, ["P0R"] * count, exam=True).error * 1000
+    summary, episodes = [], []
+    previous = None
+    for name, rules in [*enumerate(history), ("grid", fixed)]:
+        run = evaluate(test, rules)
+        scores = run["error"] * 1000
+        cells = run["probe"].cells()
+        pairs = [rules.get(key, DEFAULT) for key in cells]
+        if name == ROUNDS:
+            swapped = swapped_control(test, pairs)
+        # Reconstruct the two-probe choice for a separate budget comparison.
+        first = [pair[0] for pair in pairs]
+        better = measure(test, first).error < run["probe"].error
+        winner = [n if b else "P0R" for n, b in zip(first, better, strict=True)]
+        two = measure(test, winner, exam=True).error * 1000
+        summary.append({"version": name, "one_mrad": round(float(base.mean()), 6),
+                        "two_mrad": round(float(two.mean()), 6), "three_mrad": run["mean"],
+                        "p90_mrad": round(float(np.quantile(scores, .9)), 6),
+                        "under_40": int((scores < 40).sum())})
+        if name in CHECKPOINTS or name == "grid":
+            for j in range(count):
+                episodes.append({"version": name, "task": j, "cell": cells[j],
+                                 "first": first[j], "second": pairs[j][1],
+                                 "chosen": run["chosen"][j],
+                                 "one_mrad": round(float(base[j]), 6),
+                                 "two_mrad": round(float(two[j]), 6),
+                                 "three_mrad": round(float(scores[j]), 6)})
+            if previous is not None and name != "grid":
+                print(f"Stage {name}: better {int((scores < previous).sum())}, "
+                      f"worse {int((scores > previous).sum())}")
+            previous = scores
+    return {"swapped.csv": as_csv(swapped), "summary.csv": as_csv(summary), "episodes.csv": as_csv(episodes),
+            "grid.csv": grid, "versions.json": json.dumps(history, indent=2)+"\n"}
+
+
+def run(folder: Path, *, replay: bool) -> None:
+    """Generate new evidence or detect divergence in a stored run."""
+    if not replay:
+        folder.mkdir(parents=True, exist_ok=False)
+    history = evolve(folder, replay=replay)
+    for filename, content in score(history).items():
+        path = folder / filename
+        if replay:
+            if path.read_text() != content:
+                raise ValueError(f"mismatch in {filename}")
+        else:
+            path.write_text(content)
+    print("Verified." if replay else "Experiment complete.")
 
 
 if __name__ == "__main__":
@@ -92,12 +110,4 @@ if __name__ == "__main__":
     parser.add_argument("action", choices=["live", "verify"])
     parser.add_argument("folder", type=Path)
     args = parser.parse_args()
-    if args.action == "live":
-        args.folder.mkdir(parents=True, exist_ok=False)
-        for name, content in collect(args.folder, replay=False).items():
-            (args.folder / name).write_text(content)
-    else:
-        for name, content in collect(args.folder, replay=True).items():
-            if content != (args.folder / name).read_text():
-                raise ValueError(f"held-out scores do not match {name}")
-        print("Verified four Luna histories, their shared first proposal and all scores.")
+    run(args.folder, replay=args.action == "verify")
