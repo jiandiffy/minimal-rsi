@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from agent import agent_loop, mask_rules
+from agent import Variant, agent_loop, context, mask_rules
 from luna import parse
 
 
@@ -50,6 +50,28 @@ class AgentTests(unittest.TestCase):
         with patch("agent.make_batch", wraps=make_batch) as make:
             agent_loop(42, Path("evidence/42.jsonl"), replay=True)
             self.assertEqual([c.args[1] for c in make.call_args_list], ["train", "valid"])
+
+    def test_filter_hides_all_signals_even_when_trial_is_incumbent(self):
+        first = self.records()[0]
+        result = first["output"]["content"]
+        result["trial"] = result["incumbent"]
+        source = [first["system"], first["input"], first["output"]]
+        visible = context(source, Variant.NO_SIGNAL)
+        self.assertNotIn('"signal":', json.dumps(visible))
+        self.assertIn("signal", result["incumbent"])
+        self.assertEqual(visible[-1]["content"]["trial"]["valid"], result["trial"]["valid"])
+
+    def test_current_only_exposes_the_incumbent(self):
+        first = self.records()[0]
+        messages = context([first["system"], first["input"], first["output"]], Variant.CURRENT)
+        self.assertEqual(len(messages), 2)
+        self.assertEqual(set(messages[1]["content"]), {"incumbent", "remaining"})
+        self.assertEqual(messages[1]["content"]["remaining"], 7)
+
+    def test_branch_cannot_substitute_an_independent_first_proposal(self):
+        with self.assertRaisesRegex(ValueError, "mismatch at turn 1"):
+            agent_loop(42, Path("evidence/masked.jsonl"), replay=True,
+                       variant=Variant.MASKED, first=self.records()[1]["reply"])
 
     @staticmethod
     def records():

@@ -12,6 +12,8 @@ class Batch:
     """One column per episode. Only the simulator sees plant parameters."""
     q: np.ndarray
     v: np.ndarray
+    acceleration: np.ndarray
+    omega: np.ndarray
     features: np.ndarray
     inertia: np.ndarray
     damping: np.ndarray
@@ -20,8 +22,7 @@ class Batch:
 
 def make_batch(seed: int, split: str) -> Batch:
     """Generate reproducible, independent episodes for a named split."""
-    index, size = {"train": (1, 12), "valid": (2, 16),
-                   "test": (3, 64), "stress": (4, 64)}[split]
+    index, size = {"train": (1, 12), "valid": (2, 16), "test": (3, 64)}[split]
     rng = np.random.default_rng([seed, index])
     amp = rng.uniform(.25, .65, size)
     omega = rng.uniform(2, 5, size)
@@ -31,14 +32,12 @@ def make_batch(seed: int, split: str) -> Batch:
     # Fixed hidden units with two sensitivities per reference signal.
     features = np.tanh(np.stack([q, v/3, a/12, 2*q, v/1.5, a/6], axis=-1))
     inertia = rng.uniform(.7, 1.3, size)
-    if split == "stress":
-        inertia += 1
-    return Batch(q, v, features, inertia, rng.uniform(.2, .8, size),
+    return Batch(q, v, a, omega, features, inertia, rng.uniform(.2, .8, size),
                  rng.uniform(2, 5, size))
 
 
-def rollout(batch: Batch, weights: list[float], *, teach: bool = False) -> dict:
-    """Measure tracking before each integration step. Optionally return a teaching signal."""
+def simulate(batch: Batch, weights: list[float]) -> tuple[np.ndarray, np.ndarray]:
+    """Return the angle error and PD correction at each sample, before integration."""
     q, v = batch.q[0].copy(), batch.v[0].copy()
     feedforward = np.sum(batch.features * weights, axis=-1)
     error = np.empty_like(batch.q)
@@ -49,6 +48,12 @@ def rollout(batch: Batch, weights: list[float], *, teach: bool = False) -> dict:
         torque = np.clip(correction[i] + feedforward[i], -25, 25)
         v += DT * (torque - batch.damping*v - batch.gravity*np.sin(q)) / batch.inertia
         q += DT * v
+    return error, correction
+
+
+def rollout(batch: Batch, weights: list[float], *, teach: bool = False) -> dict:
+    """Measure tracking before each integration step. Optionally return a teaching signal."""
+    error, correction = simulate(batch, weights)
     score = float(np.sqrt(np.mean(error**2)))
     if not np.isfinite(score):
         raise ArithmeticError("non-finite tracking error")

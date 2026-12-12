@@ -1,7 +1,8 @@
 """Run a bounded tool loop. Only Luna can propose a policy or rewrite its rule."""
 
-from dataclasses import asdict
 from copy import deepcopy
+from dataclasses import asdict
+from enum import StrEnum
 import json
 from pathlib import Path
 
@@ -44,9 +45,43 @@ def mask_rules(messages: list[dict]) -> list[dict]:
     return visible
 
 
+class Variant(StrEnum):
+    """Only the information available after the shared first proposal changes."""
+    FULL = "full"
+    MASKED = "masked"
+    NO_SIGNAL = "no_signal"
+    CURRENT = "current"
+
+
+def context(messages: list[dict], variant: Variant) -> list[dict]:
+    """Construct the entire prompt, removing withheld fields from older turns too."""
+    if len(messages) == 2:
+        return messages
+    match variant:
+        case Variant.FULL:
+            return messages
+        case Variant.MASKED:
+            return mask_rules(messages)
+        case Variant.NO_SIGNAL:
+            visible = deepcopy(messages)
+            del visible[1]["content"]["incumbent"]["signal"]
+            for msg in visible[2:]:
+                if msg["role"] == "tool":
+                    for key in ("trial", "incumbent"):
+                        msg["content"][key].pop("signal", None)
+            return visible
+        case Variant.CURRENT:
+            last = messages[-1]["content"]
+            state = {key: last[key] for key in ("incumbent", "remaining")}
+            return [messages[0], {"role": "user", "content": state}]
+    raise ValueError(f"unknown ablation: {variant}")
+
+
 def agent_loop(seed: int, path: Path, *, replay: bool = False,
-               masked: bool = False) -> list[dict]:
+               variant: Variant = Variant.FULL, first: str | None = None) -> list[dict]:
     """Append each complete turn, or reconstruct all decisions from recorded replies."""
+    if (variant == Variant.FULL) != (first is None):
+        raise ValueError("only ablations must supply the full run’s first reply")
     train, valid = make_batch(seed, "train"), make_batch(seed, "valid")
     initial = Policy([0.] * WIDTH, "Start with a conservative correction from training feedback.")
     best = observe(initial, train, valid)
@@ -62,15 +97,18 @@ def agent_loop(seed: int, path: Path, *, replay: bool = False,
         path.touch(exist_ok=False)
     while True:
         index = len(history) - 1
-        visible = mask_rules(messages) if masked else messages
-        raw = records[index]["reply"] if replay else read_reply(visible)
+        visible = context(messages, variant)
+        if index == 0 and first is not None:
+            raw = first
+        else:
+            raw = records[index]["reply"] if replay else read_reply(visible)
         proposal = parse(raw)
         if (proposal is None) != (index == BUDGET):
             raise ValueError("expected eight trials followed by finish")
         turn = {"seed": seed, "model": MODEL, "effort": EFFORT, "turn": index + 1,
                 "input": visible[-1], "reply": raw}
-        if masked:
-            turn["mask_rules"] = True
+        if variant != Variant.FULL:
+            turn["variant"] = variant.value
         if index == 0:
             turn["system"] = messages[0]
         if proposal is not None:
